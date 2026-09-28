@@ -1,0 +1,1 @@
+{"identifier":"main","description":"Ventana local con selección de archivos y confirmaciones","windows":["main"],"permissions":["core:default","dialog:allow-open","dialog:allow-confirm","dialog:allow-save"]}

@@ -1,0 +1,15 @@
+CREATE TABLE products(id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, barcode TEXT UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL, price INTEGER NOT NULL CHECK(price>=0), cost INTEGER NOT NULL CHECK(cost>=0), unit TEXT NOT NULL CHECK(unit IN ('unidad','kg')), stock INTEGER NOT NULL DEFAULT 0 CHECK(stock>=0), active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE suppliers(id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL, email TEXT NOT NULL, notes TEXT NOT NULL);
+CREATE TABLE cash_sessions(id TEXT PRIMARY KEY, opened_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, closed_at TEXT, opening INTEGER NOT NULL CHECK(opening>=0), expected INTEGER, counted INTEGER);
+CREATE UNIQUE INDEX one_open_cash ON cash_sessions((1)) WHERE closed_at IS NULL;
+CREATE TABLE sales(id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, total INTEGER NOT NULL CHECK(total>=0), payment TEXT NOT NULL CHECK(payment IN ('efectivo','tarjeta')), session_id TEXT NOT NULL REFERENCES cash_sessions(id));
+CREATE TABLE sale_lines(id TEXT PRIMARY KEY, sale_id TEXT NOT NULL REFERENCES sales(id), product_id TEXT NOT NULL REFERENCES products(id), description TEXT NOT NULL, code TEXT NOT NULL, price INTEGER NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>0), total INTEGER NOT NULL, returned INTEGER NOT NULL DEFAULT 0 CHECK(returned>=0 AND returned<=quantity));
+CREATE TABLE returns(id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, sale_id TEXT NOT NULL REFERENCES sales(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, reason TEXT NOT NULL, total INTEGER NOT NULL);
+CREATE TABLE return_lines(id TEXT PRIMARY KEY, return_id TEXT NOT NULL REFERENCES returns(id), sale_line_id TEXT NOT NULL REFERENCES sale_lines(id), quantity INTEGER NOT NULL CHECK(quantity>0), total INTEGER NOT NULL);
+CREATE TABLE stock_movements(id TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, reference TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE cash_movements(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES cash_sessions(id), amount INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, reference TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE imports(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, sheet TEXT NOT NULL, report TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE operations(request_key TEXT PRIMARY KEY, result TEXT NOT NULL);
+CREATE INDEX stock_history ON stock_movements(product_id,created_at);
+CREATE INDEX sale_line_sale ON sale_lines(sale_id);
+PRAGMA user_version=1;

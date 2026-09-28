@@ -1,0 +1,31 @@
+[package]
+name = "doggyapp"
+version = "0.1.1"
+edition = "2021"
+[lib]
+name = "doggyapp_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+[[bin]]
+name = "doggyapp"
+path = "src/main.rs"
+required-features = ["desktop"]
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-build"]
+[build-dependencies]
+tauri-build = { version = "2", features = [], optional = true }
+[dependencies]
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+rusqlite = { version = "0.40", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+calamine = "0.36"
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4"] }
+fs2 = "0.4"
+ring = "=0.17.14"
+ureq = { version = "=3.4.0", default-features = false, features = ["rustls", "json"] }
+[dev-dependencies]
+tempfile = "3"
