@@ -10,6 +10,414 @@ fn store() -> (tempfile::TempDir, Store) {
 }
 
 #[test]
+fn product_delete_preview_eligible_unused_and_single_import_balance() {
+    let (_dir, store) = store();
+    let mut runtime = Runtime::new(store);
+    runtime.execute("admin_bootstrap", json!({"username":"owner","password":"preview-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"owner","password":"preview-password"})).unwrap();
+    let unused = product(&runtime.store, "PREVIEW-UNUSED", "unidad", "1,00", "0");
+    let imported = product(&runtime.store, "PREVIEW-IMPORTED", "unidad", "1,00", "0");
+    let c = runtime.store.conn().unwrap();
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('preview-import','preview-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('preview-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','preview-import')", [&imported]).unwrap();
+    drop(c);
+    let before = fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap();
+    let result = runtime.execute("product_delete_preview", json!({"product_ids":[imported,unused]})).unwrap();
+    assert_eq!(result, json!({"items":[
+        {"product_id":imported,"name":"Producto PREVIEW-IMPORTED","code":"PREVIEW-IMPORTED","eligible":true,"block_reason":null},
+        {"product_id":unused,"name":"Producto PREVIEW-UNUSED","code":"PREVIEW-UNUSED","eligible":true,"block_reason":null}
+    ]}));
+    assert_eq!(fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap(), before);
+}
+
+#[test]
+fn product_delete_preview_blocks_frequent_sales_deliveries_receipts_and_other_movements() {
+    let (_dir, store) = store();
+    let mut runtime = Runtime::new(store);
+    runtime.execute("admin_bootstrap", json!({"username":"owner","password":"preview-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"owner","password":"preview-password"})).unwrap();
+    let ids: Vec<String> = (0..6).map(|n| product(&runtime.store, &format!("PREVIEW-{n}"), "unidad", "1,00", "0")).collect();
+    runtime.execute("quick_products_set", json!({"quick_product_ids":[ids[0]]})).unwrap();
+    let c = runtime.store.conn().unwrap();
+    c.execute("INSERT INTO cash_sessions(id,opening) VALUES('preview-session',0)", []).unwrap();
+    c.execute("INSERT INTO sales(id,request_key,total,payment,session_id) VALUES('preview-sale','preview-sale-key',100,'efectivo','preview-session')", []).unwrap();
+    c.execute("INSERT INTO sale_lines(id,sale_id,product_id,description,code,price,quantity,total) VALUES('preview-sale-line','preview-sale',?1,'Producto','SALE',100,1000,100)", [&ids[1]]).unwrap();
+    let user_id: String = c.query_row("SELECT id FROM users WHERE username='owner'", [], |r| r.get(0)).unwrap();
+    c.execute("INSERT INTO deliveries(id,request_key,customer_name,customer_surname,customer_address,customer_phone,delivery_date,delivery_slot,payment_method,delivery_status,payment_status,total,created_by_user_id) VALUES('preview-delivery','preview-delivery-key','A','B','C','D','2026-09-29','mañana','efectivo','pendiente','pendiente',100,?1)", [&user_id]).unwrap();
+    c.execute("INSERT INTO delivery_lines(id,delivery_id,product_id,description,code,unit,price_mode,price,cost,quantity,total) VALUES('preview-delivery-line','preview-delivery',?1,'Producto','DEL','unidad','venta',100,0,1000,100)", [&ids[2]]).unwrap();
+    c.execute("INSERT INTO suppliers(id,name,phone,email,notes) VALUES('preview-supplier','Proveedor','','','')", []).unwrap();
+    c.execute("INSERT INTO supplier_receipts(id,request_key,supplier_id) VALUES('preview-receipt','preview-receipt-key','preview-supplier')", []).unwrap();
+    c.execute("INSERT INTO supplier_receipt_lines(id,receipt_id,product_id,quantity) VALUES('preview-receipt-line','preview-receipt',?1,1000)", [&ids[3]]).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('preview-movement',?1,0,'ajuste','Prueba','')", [&ids[4]]).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('preview-fake-import',?1,0,'saldo inicial Nextar','Importación de saldo inicial','missing-import')", [&ids[5]]).unwrap();
+    drop(c);
+    let result = runtime.execute("product_delete_preview", json!({"product_ids":ids})).unwrap();
+    let reasons: Vec<&str> = result["items"].as_array().unwrap().iter().map(|item| item["block_reason"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["frequent", "sale", "delivery", "receipt", "movement", "movement"]);
+    assert!(result["items"].as_array().unwrap().iter().all(|item| item["eligible"] == false));
+}
+
+#[test]
+fn product_delete_preview_rejects_invalid_ids_and_payloads() {
+    let (_dir, store) = store();
+    let mut runtime = Runtime::new(store);
+    runtime.execute("admin_bootstrap", json!({"username":"owner","password":"preview-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"owner","password":"preview-password"})).unwrap();
+    let existing = product(&runtime.store, "PREVIEW-VALID", "unidad", "1,00", "0");
+    for payload in [json!({}), json!([]), json!({"product_ids":[]}), json!({"product_ids":[existing,existing]}),
+        json!({"product_ids":["missing"]}), json!({"product_ids":[existing,"missing"]}),
+        json!({"product_ids":[null]}), json!({"product_ids":[""]}), json!({"product_ids":[" "]}),
+        json!({"product_ids":[existing],"role":"Admin"}),
+        json!({"product_ids":(0..10_001).map(|n| format!("id-{n}")).collect::<Vec<_>>()})] {
+        assert!(runtime.execute("product_delete_preview", payload).is_err());
+    }
+    assert_eq!(count(&runtime.store, "products"), 1);
+}
+
+#[test]
+fn product_delete_preview_employee_forged_admin_role_is_denied_without_mutation() {
+    let (_dir, store) = store();
+    let mut runtime = Runtime::new(store);
+    runtime.execute("admin_bootstrap", json!({"username":"owner","password":"preview-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"owner","password":"preview-password"})).unwrap();
+    let id = product(&runtime.store, "PREVIEW-DENIED", "unidad", "1,00", "0");
+    runtime.execute("user_create_employee", json!({"username":"worker","password":"preview-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"worker","password":"preview-password"})).unwrap();
+    let before = fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap();
+    assert_eq!(runtime.execute("product_delete_preview", json!({"product_ids":[id],"role":"Admin"})).unwrap_err().to_string(), "Operación no permitida");
+    assert_eq!(fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap(), before);
+}
+
+#[test]
+fn product_delete_migration_upgrades_v19_and_allows_only_import_balance() {
+    let (_dir, store) = store();
+    let imported = product(&store, "MIGRATION-IMPORT", "unidad", "1,00", "0");
+    let mut c = store.conn().unwrap();
+    c.execute_batch("DROP TRIGGER stock_no_delete;
+        CREATE TRIGGER stock_no_delete BEFORE DELETE ON stock_movements BEGIN SELECT RAISE(ABORT,'El historial de inventario no se puede borrar'); END;
+        PRAGMA user_version=19;").unwrap();
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('migration-import','migration-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("UPDATE products SET stock=1000 WHERE id=?1", [&imported]).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-initial',?1,1000,'saldo inicial Nextar','Importación de saldo inicial','migration-import')", [&imported]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-initial'", []).is_err());
+    migrate(&mut c).unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+    assert_eq!(c.execute("DELETE FROM stock_movements WHERE id='migration-initial'", []).unwrap(), 1);
+    let schema_version: i64 = c.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
+    migrate(&mut c).unwrap();
+    assert_eq!(c.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), schema_version);
+}
+
+#[test]
+fn product_delete_migration_new_database_keeps_history_protected() {
+    let (_dir, store) = store();
+    let mut c = store.conn().unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+    migrate(&mut c).unwrap();
+    let normal = product(&store, "MIGRATION-NORMAL", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-normal',?1,0,'ajuste','Prueba','')", [&normal]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-normal'", []).is_err());
+    assert!(c.execute("UPDATE stock_movements SET reason='Otro' WHERE id='migration-normal'", []).is_err());
+    let imported = product(&store, "MIGRATION-NEW-IMPORT", "unidad", "1,00", "0");
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('migration-new-import','migration-new-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-new-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','migration-new-import')", [&imported]).unwrap();
+    assert_eq!(c.execute("DELETE FROM stock_movements WHERE id='migration-new-initial'", []).unwrap(), 1);
+}
+
+#[test]
+fn product_delete_migration_rejects_fake_import_and_later_activity() {
+    let (_dir, store) = store();
+    let c = store.conn().unwrap();
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('migration-guard-import','migration-guard-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    let fake = product(&store, "MIGRATION-FAKE", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-fake',?1,0,'saldo inicial Nextar','Importación de saldo inicial','missing')", [&fake]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-fake'", []).is_err());
+    let changed = product(&store, "MIGRATION-CHANGED", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-changed',?1,0,'saldo inicial Nextar','Otro motivo','migration-guard-import')", [&changed]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-changed'", []).is_err());
+    let active = product(&store, "MIGRATION-ACTIVE", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-active-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','migration-guard-import')", [&active]).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-active-later',?1,0,'ajuste','Prueba','')", [&active]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-active-initial'", []).is_err());
+    let sold = product(&store, "MIGRATION-SOLD", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-sold-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','migration-guard-import')", [&sold]).unwrap();
+    c.execute("INSERT INTO cash_sessions(id,opening) VALUES('migration-session',0)", []).unwrap();
+    c.execute("INSERT INTO sales(id,request_key,total,payment,session_id) VALUES('migration-sale','migration-sale-key',100,'efectivo','migration-session')", []).unwrap();
+    c.execute("INSERT INTO sale_lines(id,sale_id,product_id,description,code,price,quantity,total) VALUES('migration-line','migration-sale',?1,'Producto','SOLD',100,1000,100)", [&sold]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-sold-initial'", []).is_err());
+    let delivered = product(&store, "MIGRATION-DELIVERED", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-delivered-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','migration-guard-import')", [&delivered]).unwrap();
+    c.execute("INSERT INTO users(id,username,role,password_hash) VALUES('migration-user','owner','Admin','synthetic-hash')", []).unwrap();
+    c.execute("INSERT INTO deliveries(id,request_key,customer_name,customer_surname,customer_address,customer_phone,delivery_date,delivery_slot,payment_method,delivery_status,payment_status,total,created_by_user_id) VALUES('migration-delivery','migration-delivery-key','A','B','C','D','2026-09-29','mañana','efectivo','pendiente','pendiente',100,'migration-user')", []).unwrap();
+    c.execute("INSERT INTO delivery_lines(id,delivery_id,product_id,description,code,unit,price_mode,price,cost,quantity,total) VALUES('migration-delivery-line','migration-delivery',?1,'Producto','DEL','unidad','venta',100,0,1000,100)", [&delivered]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-delivered-initial'", []).is_err());
+    let received = product(&store, "MIGRATION-RECEIVED", "unidad", "1,00", "0");
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('migration-received-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','migration-guard-import')", [&received]).unwrap();
+    c.execute("INSERT INTO suppliers(id,name,phone,email,notes) VALUES('migration-supplier','Proveedor','','','')", []).unwrap();
+    c.execute("INSERT INTO supplier_receipts(id,request_key,supplier_id) VALUES('migration-receipt','migration-receipt-key','migration-supplier')", []).unwrap();
+    c.execute("INSERT INTO supplier_receipt_lines(id,receipt_id,product_id,quantity) VALUES('migration-receipt-line','migration-receipt',?1,1000)", [&received]).unwrap();
+    assert!(c.execute("DELETE FROM stock_movements WHERE id='migration-received-initial'", []).is_err());
+    let remaining: i64 = c.query_row("SELECT COUNT(*) FROM stock_movements", [], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 7);
+}
+
+#[test]
+fn product_delete_backup_v20_round_trip_keeps_import_balance_and_trigger() {
+    let (source_dir, source) = store();
+    let product_id = product(&source, "DELETE-BACKUP-V20", "unidad", "1,00", "0");
+    let c = source.conn().unwrap();
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('delete-backup-import','delete-backup-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('delete-backup-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','delete-backup-import')", [&product_id]).unwrap();
+    drop(c);
+    let archive = source.backup(source_dir.path(), false).unwrap();
+    let manifest: Value = {
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
+    };
+    assert_eq!(manifest["schema"], 17);
+    let extracted = source_dir.path().join("delete-backup-v20");
+    backup::unpack(&archive, &extracted).unwrap();
+    assert_eq!(connect(&extracted.join("data.sqlite")).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+    let (_target_dir, target) = store();
+    target.restore(&archive, true).unwrap();
+    let c = target.conn().unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM stock_movements WHERE id='delete-backup-initial' AND product_id=?1", [&product_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(c.execute("DELETE FROM stock_movements WHERE id='delete-backup-initial'", []).unwrap(), 1);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+}
+
+#[test]
+fn product_delete_backup_v19_restores_and_migrates_to_v20() {
+    let (source_dir, source) = store();
+    let product_id = product(&source, "DELETE-BACKUP-V19", "unidad", "2,00", "0");
+    let current = source.backup(source_dir.path(), false).unwrap();
+    let extracted = source_dir.path().join("delete-backup-v19-source");
+    backup::unpack(&current, &extracted).unwrap();
+    let db_path = extracted.join("data.sqlite");
+    let c = connect(&db_path).unwrap();
+    c.execute_batch("DROP TRIGGER stock_no_delete;
+        CREATE TRIGGER stock_no_delete BEFORE DELETE ON stock_movements BEGIN SELECT RAISE(ABORT,'El historial de inventario no se puede borrar'); END;
+        PRAGMA user_version=19;").unwrap();
+    drop(c);
+    let legacy = source_dir.path().join("delete-backup-v19.petbackup");
+    rewrite_backup_db(&current, &legacy, fs::read(&db_path).unwrap(), 16);
+    let (_target_dir, target) = store();
+    target.restore(&legacy, true).unwrap();
+    let c = target.conn().unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+    assert_eq!(c.query_row("SELECT code FROM products WHERE id=?1", [&product_id], |r| r.get::<_, String>(0)).unwrap(), "DELETE-BACKUP-V19");
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('delete-backup-legacy-import','delete-backup-legacy-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('delete-backup-legacy-initial',?1,0,'saldo inicial Nextar','Importación de saldo inicial','delete-backup-legacy-import')", [&product_id]).unwrap();
+    assert_eq!(c.execute("DELETE FROM stock_movements WHERE id='delete-backup-legacy-initial'", []).unwrap(), 1);
+}
+
+#[test]
+fn product_delete_backup_rejects_incompatible_archive_without_switching_active_data() {
+    let (dir, store) = store();
+    let product_id = product(&store, "DELETE-BACKUP-KEEP", "unidad", "1,00", "2");
+    let active = store.active().unwrap();
+    let before = fs::read(active.join("data.sqlite")).unwrap();
+    let current = store.backup(dir.path(), false).unwrap();
+    let extracted = dir.path().join("delete-backup-invalid-source");
+    backup::unpack(&current, &extracted).unwrap();
+    let db_path = extracted.join("data.sqlite");
+    let c = connect(&db_path).unwrap();
+    c.execute_batch("PRAGMA user_version=21").unwrap();
+    drop(c);
+    let future = dir.path().join("delete-backup-future.petbackup");
+    rewrite_backup_db(&current, &future, fs::read(&db_path).unwrap(), 17);
+    assert!(store.restore(&future, true).is_err());
+    assert_eq!(store.active().unwrap(), active);
+    assert_eq!(stock(&store, &product_id), 2000);
+    assert_eq!(fs::read(active.join("data.sqlite")).unwrap(), before);
+    let c = connect(&db_path).unwrap();
+    c.execute_batch("PRAGMA user_version=19").unwrap();
+    drop(c);
+    let mismatched = dir.path().join("delete-backup-mismatched.petbackup");
+    rewrite_backup_db(&current, &mismatched, fs::read(&db_path).unwrap(), 17);
+    assert!(store.restore(&mismatched, true).is_err());
+    assert_eq!(store.active().unwrap(), active);
+    assert_eq!(fs::read(active.join("data.sqlite")).unwrap(), before);
+}
+
+fn delete_test_runtime() -> (tempfile::TempDir, Runtime) {
+    let (dir, store) = store();
+    let mut runtime = Runtime::new(store);
+    runtime.execute("admin_bootstrap", json!({"username":"owner","password":"delete-confirm-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"owner","password":"delete-confirm-password"})).unwrap();
+    (dir, runtime)
+}
+
+#[test]
+fn product_delete_confirm_deletes_unused_and_import_only_atomically() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let unused = product(&runtime.store, "DELETE-UNUSED", "unidad", "1,00", "0");
+    let imported = product(&runtime.store, "DELETE-IMPORTED", "unidad", "1,00", "0");
+    let c = runtime.store.conn().unwrap();
+    c.execute("INSERT INTO imports(id,fingerprint,filename,sheet,report) VALUES('delete-import','delete-fingerprint','test.xlsx','Sheet1','{}')", []).unwrap();
+    c.execute("UPDATE products SET stock=1000 WHERE id=?1", [&imported]).unwrap();
+    c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('delete-initial',?1,1000,'saldo inicial Nextar','Importación de saldo inicial','delete-import')", [&imported]).unwrap();
+    drop(c);
+    let result = runtime.execute("product_delete_confirm", json!({"product_ids":[unused,imported],"request_key":"delete-success"})).unwrap();
+    assert_eq!(result, json!({"kind":"product_delete_confirm","product_ids":[unused,imported],"deleted":2}));
+    assert_eq!(count(&runtime.store, "products"), 0);
+    assert_eq!(count(&runtime.store, "stock_movements"), 0);
+    assert_eq!(count(&runtime.store, "imports"), 0);
+    assert_eq!(count(&runtime.store, "operations"), 3); // two product saves and confirmation
+}
+
+fn imported_product_ids(store: &Store, import_id: &str) -> Vec<String> {
+    let c = store.conn().unwrap();
+    let mut query = c.prepare("SELECT product_id FROM stock_movements WHERE reference=?1 AND kind='saldo inicial Nextar' AND reason='Importación de saldo inicial' ORDER BY product_id").unwrap();
+    query.query_map([import_id], |row| row.get(0)).unwrap().map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn product_delete_import_total_allows_same_file_again() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let preview = import::preview(&runtime.store, &import_request()).unwrap();
+    let imported = import::commit(&runtime.store, &preview, true).unwrap();
+    let ids = imported_product_ids(&runtime.store, imported["id"].as_str().unwrap());
+    assert_eq!(ids.len(), 2);
+    assert!(import::preview(&runtime.store, &import_request()).is_err());
+
+    runtime.execute("product_delete_confirm", json!({"product_ids":ids,"request_key":"delete-import-total"})).unwrap();
+    assert_eq!(count(&runtime.store, "products"), 0);
+    assert_eq!(count(&runtime.store, "stock_movements"), 0);
+    assert_eq!(count(&runtime.store, "imports"), 0);
+
+    let repeated = import::preview(&runtime.store, &import_request()).unwrap();
+    assert_eq!(repeated["fingerprint"], preview["fingerprint"]);
+    assert_eq!(import::commit(&runtime.store, &repeated, true).unwrap()["imported"], 2);
+    assert_eq!(count(&runtime.store, "products"), 2);
+    assert_eq!(count(&runtime.store, "imports"), 1);
+    assert!(import::preview(&runtime.store, &import_request()).is_err());
+}
+
+#[test]
+fn product_delete_import_partial_keeps_fingerprint() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let preview = import::preview(&runtime.store, &import_request()).unwrap();
+    let imported = import::commit(&runtime.store, &preview, true).unwrap();
+    let import_id = imported["id"].as_str().unwrap();
+    let ids = imported_product_ids(&runtime.store, import_id);
+    assert_eq!(ids.len(), 2);
+
+    runtime.execute("product_delete_confirm", json!({"product_ids":[ids[0]],"request_key":"delete-import-partial"})).unwrap();
+    assert_eq!(count(&runtime.store, "products"), 1);
+    assert_eq!(imported_product_ids(&runtime.store, import_id), vec![ids[1].clone()]);
+    assert_eq!(count(&runtime.store, "imports"), 1);
+    assert!(import::preview(&runtime.store, &import_request()).is_err());
+    assert!(import::commit(&runtime.store, &preview, true).is_err());
+
+    runtime.execute("product_delete_confirm", json!({"product_ids":[ids[1]],"request_key":"delete-import-last"})).unwrap();
+    assert_eq!(count(&runtime.store, "imports"), 0);
+    assert!(import::preview(&runtime.store, &import_request()).is_ok());
+}
+
+#[test]
+fn product_delete_import_later_activity_blocks_without_mutation() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let preview = import::preview(&runtime.store, &import_request()).unwrap();
+    let imported = import::commit(&runtime.store, &preview, true).unwrap();
+    let ids = imported_product_ids(&runtime.store, imported["id"].as_str().unwrap());
+    runtime.store.conn().unwrap().execute(
+        "INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('delete-import-later',?1,0,'ajuste','Actividad posterior','')",
+        [&ids[1]],
+    ).unwrap();
+    let before = (count(&runtime.store, "products"), count(&runtime.store, "stock_movements"), count(&runtime.store, "imports"), count(&runtime.store, "operations"));
+
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":ids,"request_key":"delete-import-active"})).is_err());
+    assert_eq!((count(&runtime.store, "products"), count(&runtime.store, "stock_movements"), count(&runtime.store, "imports"), count(&runtime.store, "operations")), before);
+    assert!(import::preview(&runtime.store, &import_request()).is_err());
+}
+
+#[test]
+fn product_delete_import_cleanup_failure_rolls_back_products_and_movements() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let preview = import::preview(&runtime.store, &import_request()).unwrap();
+    let imported = import::commit(&runtime.store, &preview, true).unwrap();
+    let ids = imported_product_ids(&runtime.store, imported["id"].as_str().unwrap());
+    runtime.store.conn().unwrap().execute_batch(
+        "CREATE TRIGGER reject_import_cleanup BEFORE DELETE ON imports BEGIN SELECT RAISE(ABORT, 'test import cleanup failure'); END;",
+    ).unwrap();
+    let before = (count(&runtime.store, "products"), count(&runtime.store, "stock_movements"), count(&runtime.store, "imports"), count(&runtime.store, "operations"));
+
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":ids,"request_key":"delete-import-rollback"})).is_err());
+    assert_eq!((count(&runtime.store, "products"), count(&runtime.store, "stock_movements"), count(&runtime.store, "imports"), count(&runtime.store, "operations")), before);
+    assert!(import::preview(&runtime.store, &import_request()).is_err());
+}
+
+#[test]
+fn product_delete_confirm_replays_same_selection_and_rejects_key_reuse() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let first = product(&runtime.store, "DELETE-REPLAY-A", "unidad", "1,00", "0");
+    let second = product(&runtime.store, "DELETE-REPLAY-B", "unidad", "1,00", "0");
+    let request = json!({"product_ids":[first],"request_key":"delete-replay"});
+    let result = runtime.execute("product_delete_confirm", request.clone()).unwrap();
+    let before = count(&runtime.store, "operations");
+    assert_eq!(runtime.execute("product_delete_confirm", request).unwrap(), result);
+    assert_eq!(count(&runtime.store, "operations"), before);
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":[second],"request_key":"delete-replay"})).is_err());
+    assert_eq!(count(&runtime.store, "products"), 1);
+}
+
+#[test]
+fn product_delete_confirm_mixed_selection_leaves_all_rows_untouched() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let eligible = product(&runtime.store, "DELETE-MIXED-A", "unidad", "1,00", "0");
+    let blocked = product(&runtime.store, "DELETE-MIXED-B", "unidad", "1,00", "1");
+    let before = fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap();
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":[eligible,blocked],"request_key":"delete-mixed"})).is_err());
+    assert_eq!(fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap(), before);
+}
+
+#[test]
+fn product_delete_confirm_rechecks_changes_after_preview_and_frequent_products() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let changed = product(&runtime.store, "DELETE-CHANGED", "unidad", "1,00", "0");
+    let frequent = product(&runtime.store, "DELETE-FREQUENT", "unidad", "1,00", "0");
+    assert_eq!(runtime.execute("product_delete_preview", json!({"product_ids":[changed,frequent]})).unwrap()["items"][0]["eligible"], true);
+    runtime.store.conn().unwrap().execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('delete-later',?1,0,'ajuste','Posterior','')", [&changed]).unwrap();
+    runtime.execute("quick_products_set", json!({"quick_product_ids":[frequent]})).unwrap();
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":[changed],"request_key":"delete-stale"})).is_err());
+    assert!(runtime.execute("product_delete_confirm", json!({"product_ids":[frequent],"request_key":"delete-frequent"})).is_err());
+    assert_eq!(count(&runtime.store, "products"), 2);
+    runtime.execute("quick_products_set", json!({"quick_product_ids":[]})).unwrap();
+    assert_eq!(runtime.execute("product_delete_confirm", json!({"product_ids":[frequent],"request_key":"delete-frequent"})).unwrap()["deleted"], 1);
+}
+
+#[test]
+fn product_delete_confirm_rejects_forged_and_invalid_payloads() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let existing = product(&runtime.store, "DELETE-PAYLOAD", "unidad", "1,00", "0");
+    let before = fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap();
+    for payload in [json!({}), json!([]), json!({"product_ids":[existing]}),
+        json!({"product_ids":[],"request_key":"empty"}),
+        json!({"product_ids":[existing,existing],"request_key":"repeat"}),
+        json!({"product_ids":[existing,"missing"],"request_key":"missing"}),
+        json!({"product_ids":[null],"request_key":"null"}),
+        json!({"product_ids":[existing],"request_key":" "}),
+        json!({"product_ids":[existing],"request_key":"forged","role":"Admin"}),
+        json!({"product_ids":[existing],"request_key":"preview","items":[{"eligible":true}]}),
+        json!({"product_ids":(0..10_001).map(|n| format!("id-{n}")).collect::<Vec<_>>(),"request_key":"large"})] {
+        assert!(runtime.execute("product_delete_confirm", payload).is_err());
+    }
+    assert_eq!(fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap(), before);
+}
+
+#[test]
+fn product_delete_confirm_employee_forged_admin_denied_without_mutation() {
+    let (_dir, mut runtime) = delete_test_runtime();
+    let existing = product(&runtime.store, "DELETE-EMPLOYEE", "unidad", "1,00", "0");
+    runtime.execute("user_create_employee", json!({"username":"worker","password":"delete-confirm-password"})).unwrap();
+    runtime.execute("auth_login", json!({"username":"worker","password":"delete-confirm-password"})).unwrap();
+    let before = fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap();
+    assert_eq!(runtime.execute("product_delete_confirm", json!({"product_ids":[existing],"request_key":"delete-forged","role":"Admin"})).unwrap_err().to_string(), "Operación no permitida");
+    assert_eq!(fs::read(runtime.store.active().unwrap().join("data.sqlite")).unwrap(), before);
+}
+
+#[test]
 fn backup_mode_defaults_to_previous_behavior_and_persists_for_this_device() {
     let (dir, store) = store();
     let mut runtime = Runtime::new(store);
@@ -942,7 +1350,7 @@ fn notification_outbox_migrates_v16_without_losing_business_rows() {
     assert_eq!(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 16);
 
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT stock FROM products WHERE id=?1", [&product_id], |row| row.get::<_, i64>(0)).unwrap(), 1000);
     c.prepare("SELECT cancel_reason FROM deliveries LIMIT 0").unwrap();
     assert_eq!(c.query_row("SELECT COUNT(*) FROM notification_outbox", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
@@ -983,7 +1391,7 @@ fn notification_retry_migrates_v17_and_restores_an_old_backup() {
     old_db.execute_batch("DROP INDEX notification_outbox_due; ALTER TABLE notification_outbox DROP COLUMN lease_until; ALTER TABLE notification_outbox DROP COLUMN lease_token; ALTER TABLE notification_outbox DROP COLUMN next_attempt_at; ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=17;").unwrap();
     assert_eq!(old_db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 17);
     migrate(&mut old_db).unwrap();
-    assert_eq!(old_db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(old_db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(old_db.query_row("SELECT status,attempts,next_attempt_at,lease_token FROM notification_outbox WHERE id=?1", [&notification_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<String>>(3)?))).unwrap(), ("pending".into(),0,0,None));
     old_db.execute_batch("DROP INDEX notification_outbox_due; ALTER TABLE notification_outbox DROP COLUMN lease_until; ALTER TABLE notification_outbox DROP COLUMN lease_token; ALTER TABLE notification_outbox DROP COLUMN next_attempt_at; ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=17;").unwrap();
     drop(old_db);
@@ -992,7 +1400,7 @@ fn notification_retry_migrates_v17_and_restores_an_old_backup() {
     let (_target_dir, target) = store();
     let result = target.restore(&old_backup, true).unwrap();
     assert_eq!(result["suppressed_notifications"], 1);
-    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(stock(&target, &product_id), 1000);
     assert_eq!(target.conn().unwrap().query_row("SELECT status,attempts,next_attempt_at,lease_token,lease_until,content FROM notification_outbox WHERE id=?1", [&notification_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<String>>(3)?,r.get::<_, Option<i64>>(4)?,r.get::<_, String>(5)?))).unwrap(), ("failed".into(),0,0,None,None,"Aviso anterior".into()));
 }
@@ -1012,7 +1420,7 @@ fn v18_backup_restores_business_data_and_suppresses_historical_pending_notificat
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
     };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     assert_eq!(manifest["version"], 1);
     let extracted = source_dir.path().join("v17-unpacked");
     backup::unpack(&archive, &extracted).unwrap();
@@ -1025,7 +1433,7 @@ fn v18_backup_restores_business_data_and_suppresses_historical_pending_notificat
     let previous_product = product(&target, "BEFORE-V17", "unidad", "1,00", "1");
     let result = target.restore(&archive, true).unwrap();
     assert_eq!(result["suppressed_notifications"], 1);
-    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(stock(&target, &product_id), 2000);
     assert_eq!(target.conn().unwrap().query_row("SELECT status,attempts,lease_token,lease_until,content FROM notification_outbox WHERE id=?1", [&pending_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?,r.get::<_, Option<String>>(2)?,r.get::<_, Option<i64>>(3)?,r.get::<_, String>(4)?))).unwrap(), ("failed".into(),0,None,None,"Nuevo envío".into()));
     assert_eq!(target.conn().unwrap().query_row("SELECT status,attempts FROM notification_outbox WHERE id=?1", [&failed_id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?))).unwrap(), ("failed".into(),2));
@@ -1059,7 +1467,7 @@ fn v16_backup_restores_into_v18_with_an_empty_outbox() {
     let (_target_dir, target) = store();
     let result = target.restore(&old, true).unwrap();
     assert_eq!(result["suppressed_notifications"], 0);
-    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(stock(&target, &product_id), 3000);
     assert_eq!(count(&target, "notification_outbox"), 0);
     assert!(old.is_file());
@@ -1075,10 +1483,10 @@ fn future_or_invalid_v18_backup_does_not_replace_active_data() {
     backup::unpack(&good, &extracted).unwrap();
     let db_path = extracted.join("data.sqlite");
     let db = connect(&db_path).unwrap();
-    db.execute_batch("PRAGMA user_version=20").unwrap();
+    db.execute_batch("PRAGMA user_version=21").unwrap();
     drop(db);
     let future = dir.path().join("future-v20.petbackup");
-    rewrite_backup_db(&good, &future, fs::read(&db_path).unwrap(), 16);
+    rewrite_backup_db(&good, &future, fs::read(&db_path).unwrap(), 17);
     assert!(store.restore(&future, true).is_err());
     assert_eq!(store.active().unwrap(), original);
     assert_eq!(stock(&store, &product_id), 2000);
@@ -1090,7 +1498,7 @@ fn future_or_invalid_v18_backup_does_not_replace_active_data() {
     invalid_db.execute_batch("PRAGMA ignore_check_constraints=ON; INSERT INTO notification_outbox(id,event_type,request_key,content,status,attempts) VALUES('bad','test','bad','Aviso','unknown',0)").unwrap();
     drop(invalid_db);
     let invalid = dir.path().join("invalid-outbox.petbackup");
-    rewrite_backup_db(&good, &invalid, fs::read(invalid_db_path).unwrap(), 16);
+    rewrite_backup_db(&good, &invalid, fs::read(invalid_db_path).unwrap(), 17);
     assert!(store.restore(&invalid, true).is_err());
     assert_eq!(store.active().unwrap(), original);
     assert_eq!(stock(&store, &product_id), 2000);
@@ -1105,7 +1513,7 @@ fn product_supplier_migrates_v18_without_assigning_existing_products() {
     db.execute_batch("ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=18").unwrap();
 
     migrate(&mut db).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(db.query_row("SELECT stock,supplier_id FROM products WHERE id=?1", [&product_id], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, Option<String>>(1)?))).unwrap(), (3000,None));
     assert!(db.execute("UPDATE products SET supplier_id='missing' WHERE id=?1", [&product_id]).is_err());
     db.execute("UPDATE products SET supplier_id=?1 WHERE id=?2", rusqlite::params![supplier["id"].as_str().unwrap(),product_id]).unwrap();
@@ -1127,7 +1535,7 @@ fn v19_backup_keeps_product_supplier_and_v18_backup_restores_unassigned() {
         let mut archive = zip::ZipArchive::new(fs::File::open(&current).unwrap()).unwrap();
         serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap()
     };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let (_new_dir, restored_new) = store();
     restored_new.restore(&current, true).unwrap();
     assert_eq!(restored_new.conn().unwrap().query_row("SELECT supplier_id FROM products WHERE id=?1", [&product_id], |r| r.get::<_, String>(0)).unwrap(), supplier["id"]);
@@ -1143,7 +1551,7 @@ fn v19_backup_keeps_product_supplier_and_v18_backup_restores_unassigned() {
     rewrite_backup_db(&current, &old_archive, fs::read(old_db_path).unwrap(), 15);
     let (_old_dir, restored_old) = store();
     restored_old.restore(&old_archive, true).unwrap();
-    assert_eq!(restored_old.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(restored_old.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(restored_old.conn().unwrap().query_row("SELECT supplier_id FROM products WHERE id=?1", [&product_id], |r| r.get::<_, Option<String>>(0)).unwrap(), None);
     assert_eq!(stock(&restored_old, &product_id), 2000);
     assert_eq!(restored_old.conn().unwrap().query_row("SELECT name FROM suppliers WHERE id=?1", [supplier["id"].as_str().unwrap()], |r| r.get::<_, String>(0)).unwrap(), "Proveedor");
@@ -1162,7 +1570,7 @@ fn v19_backup_rejects_missing_product_supplier_without_switching_active_data() {
     db.execute_batch("PRAGMA foreign_keys=OFF; UPDATE products SET supplier_id='missing' WHERE code='SUPPLIER-KEEP'").unwrap();
     drop(db);
     let invalid = dir.path().join("supplier-invalid.petbackup");
-    rewrite_backup_db(&good, &invalid, fs::read(db_path).unwrap(), 16);
+    rewrite_backup_db(&good, &invalid, fs::read(db_path).unwrap(), 17);
 
     assert!(store.restore(&invalid, true).is_err());
     assert_eq!(store.active().unwrap(), active);
@@ -1327,7 +1735,7 @@ fn migration_v2_preserves_existing_data_and_snapshots_new_line_costs() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        19
+        20
     );
     assert_eq!(
         c.query_row("SELECT price FROM products WHERE id='p'", [], |r| r
@@ -3035,7 +3443,7 @@ fn stock_minimum_backup_round_trip_and_v6_restore() {
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
     };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     assert_eq!(connect(&extracted.join("data.sqlite")).unwrap().query_row(
         "SELECT stock_minimum FROM products WHERE id=?1", [&product_id], |r| r.get::<_, Option<i64>>(0),
     ).unwrap(), Some(500));
@@ -3053,7 +3461,7 @@ fn stock_minimum_backup_round_trip_and_v6_restore() {
     let (_target_dir, target) = store();
     target.restore(&v6_archive, true).unwrap();
     let restored = target.conn().unwrap();
-    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(restored.query_row(
         "SELECT stock,stock_minimum FROM products WHERE id=?1", [&product_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
     ).unwrap(), (1250, None));
@@ -3078,7 +3486,7 @@ fn v8_backup_restores_supplier_and_stock_history_then_adds_receipt_schema() {
 
     let (_target_dir, target) = store();
     target.restore(&v8_archive, true).unwrap();
-    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(target.conn().unwrap().query_row("SELECT name FROM suppliers WHERE id=?1", [supplier["id"].as_str().unwrap()], |r| r.get::<_, String>(0)).unwrap(), "Proveedor anterior");
     assert_eq!(stock(&target, &product_id), 1000);
     assert_eq!(count(&target, "stock_movements"), 1);
@@ -3114,7 +3522,12 @@ fn rewrite_backup_db(src: &Path, dst: &Path, db: Vec<u8>, schema: u32) {
     });
 }
 fn remove_delivery_schema(c: &rusqlite::Connection) {
+    restore_legacy_stock_guard(c);
     c.execute_batch("DROP TABLE notification_outbox; DROP TABLE delivery_lines; DROP TABLE deliveries;").unwrap();
+}
+fn restore_legacy_stock_guard(c: &rusqlite::Connection) {
+    c.execute_batch("DROP TRIGGER stock_no_delete;
+        CREATE TRIGGER stock_no_delete BEFORE DELETE ON stock_movements BEGIN SELECT RAISE(ABORT,'El historial de inventario no se puede borrar'); END;").unwrap();
 }
 #[test]
 fn deliveries_migration_from_v14_preserves_existing_data_and_runs_once() {
@@ -3125,7 +3538,7 @@ fn deliveries_migration_from_v14_preserves_existing_data_and_runs_once() {
     c.execute_batch("ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=14").unwrap();
 
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT stock FROM products WHERE id=?1", [&product_id], |r| r.get::<_, i64>(0)).unwrap(), 2000);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM delivery_lines", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
@@ -3150,7 +3563,7 @@ fn deliveries_backup_round_trip_and_v14_restore() {
 
     let archive = runtime.store.backup(source_dir.path(), false).unwrap();
     let manifest: Value = { let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap(); serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap() };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
     let restored = target.conn().unwrap();
@@ -3172,7 +3585,7 @@ fn deliveries_backup_round_trip_and_v14_restore() {
     rewrite_backup_db(&archive, &legacy_archive, fs::read(db_path).unwrap(), 11);
     let (_legacy_dir, legacy) = store();
     legacy.restore(&legacy_archive, true).unwrap();
-    assert_eq!(legacy.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(legacy.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(legacy.conn().unwrap().query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(stock(&legacy, &product_id), 3000);
 }
@@ -4192,7 +4605,7 @@ fn delivery_cancel_migrates_v15_and_preserves_reason_through_backup() {
     let mut db = runtime.store.conn().unwrap();
     db.execute_batch("DROP TABLE notification_outbox; ALTER TABLE deliveries DROP COLUMN cancel_reason; ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=15").unwrap();
     migrate(&mut db).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(db.query_row("SELECT cancel_reason FROM deliveries WHERE id=?1", [&delivery_id], |r| r.get::<_, Option<String>>(0)).unwrap(), None);
     let schema_version: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
     migrate(&mut db).unwrap();
@@ -4208,6 +4621,7 @@ fn delivery_cancel_migrates_v15_and_preserves_reason_through_backup() {
 }
 
 fn remove_receipt_schema(c: &rusqlite::Connection) {
+    restore_legacy_stock_guard(c);
     c.execute_batch("DROP TRIGGER supplier_receipt_movement_insert; DROP INDEX stock_movement_receipt_line; ALTER TABLE stock_movements DROP COLUMN receipt_line_id; ALTER TABLE stock_movements DROP COLUMN receipt_id; DROP TABLE supplier_receipt_lines; DROP TABLE supplier_receipts;").unwrap();
 }
 fn remove_return_reversal_schema(c: &rusqlite::Connection) {
@@ -4230,7 +4644,7 @@ fn admin_recovery_migration_from_v13_preserves_users_and_business_data() {
     db.execute_batch("ALTER TABLE users DROP COLUMN recovery_code_hash; ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=13").unwrap();
 
     migrate(&mut db).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     let after: Vec<(String, String, String, i64, Option<String>, Option<String>)> = db.prepare("SELECT id,username,password_hash,active,deleted_at,recovery_code_hash FROM users ORDER BY username").unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap()
         .map(|r| r.unwrap()).collect();
@@ -4257,14 +4671,14 @@ fn admin_recovery_migration_backup_round_trip_preserves_hash() {
 
     let archive = runtime.store.backup(source_dir.path(), false).unwrap();
     let manifest: Value = { let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap(); serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap() };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let extracted = source_dir.path().join("recovery-unpacked");
     backup::unpack(&archive, &extracted).unwrap();
     assert_eq!(connect(&extracted.join("data.sqlite")).unwrap().query_row("SELECT recovery_code_hash FROM users WHERE id=?1", [admin_id], |r| r.get::<_, Option<String>>(0)).unwrap().as_deref(), Some(hash));
 
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
-    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(target.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(target.conn().unwrap().query_row("SELECT recovery_code_hash FROM users WHERE id=?1", [admin_id], |r| r.get::<_, Option<String>>(0)).unwrap().as_deref(), Some(hash));
     assert_eq!(stock(&target, &product_id), 2000);
 }
@@ -4290,7 +4704,7 @@ fn admin_recovery_migration_restores_v13_backup_without_hash() {
     let (_target_dir, target) = store();
     target.restore(&old_archive, true).unwrap();
     let restored = target.conn().unwrap();
-    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(restored.query_row("SELECT recovery_code_hash FROM users WHERE id=?1", [admin_id], |r| r.get::<_, Option<String>>(0)).unwrap(), None);
     assert_eq!(stock(&target, &product_id), 1000);
 }
@@ -4310,7 +4724,7 @@ fn deleted_user_migration_from_v12_preserves_accounts_and_history() {
     c.execute_batch("ALTER TABLE users DROP COLUMN recovery_code_hash; ALTER TABLE users DROP COLUMN deleted_at; ALTER TABLE products DROP COLUMN supplier_id; PRAGMA user_version=12").unwrap();
 
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT username,active,deleted_at FROM users WHERE id=?1", [employee_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).unwrap(), ("worker".into(), 0, None));
     assert_eq!(c.query_row("SELECT opened_by_user_id FROM cash_sessions WHERE id='historical-shift'", [], |r| r.get::<_, String>(0)).unwrap(), employee_id);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
@@ -4331,13 +4745,13 @@ fn deleted_user_migration_backup_round_trip_and_v12_restore() {
 
     let archive = runtime.store.backup(source_dir.path(), false).unwrap();
     let manifest: Value = { let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap(); serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap() };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let extracted = source_dir.path().join("v13-unpacked");
     backup::unpack(&archive, &extracted).unwrap();
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
     let restored = target.conn().unwrap();
-    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(restored.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(restored.query_row("SELECT active,deleted_at FROM users WHERE id=?1", [employee_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).unwrap(), (0, Some("2026-09-24 10:00:00".into())));
     assert_eq!(restored.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
@@ -4351,7 +4765,7 @@ fn deleted_user_migration_backup_round_trip_and_v12_restore() {
     let (_legacy_dir, legacy_target) = store();
     legacy_target.restore(&v12_archive, true).unwrap();
     let legacy = legacy_target.conn().unwrap();
-    assert_eq!(legacy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(legacy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(legacy.query_row("SELECT active,deleted_at FROM users WHERE id=?1", [employee_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).unwrap(), (0, None));
     assert_eq!(legacy.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
@@ -4373,7 +4787,7 @@ fn auth_backup_new_format_preserves_accounts_and_closes_previous_session() {
     let archive = source.store.backup(source_dir.path(), false).unwrap();
     let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
     let manifest: Value = serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let prior_format = source_dir.path().join("prior-with-users.petbackup");
     rewrite_archive(&archive, &prior_format, |name, bytes| {
         if name == "manifest.json" {
@@ -4449,7 +4863,7 @@ fn auth_backup_legacy_without_users_migrates_data_and_requires_bootstrap() {
     let status = runtime.execute("auth_status", json!({})).unwrap();
     assert_eq!(status["authenticated"], false);
     assert_eq!(status["needs_bootstrap"], true);
-    assert_eq!(runtime.store.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(runtime.store.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(count(&runtime.store, "users"), 0);
     assert_eq!(stock(&runtime.store, &product_id), 2000);
     assert_eq!(runtime.store.conn().unwrap().query_row("SELECT stock_minimum FROM products WHERE id=?1", [&product_id], |r| r.get::<_, Option<i64>>(0)).unwrap(), None);
@@ -4571,7 +4985,7 @@ fn migration_from_v1_preserves_existing_rows() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        19
+        20
     );
     assert_eq!(
         c.query_row("SELECT price FROM products", [], |r| r.get::<_, i64>(0))
@@ -4605,7 +5019,7 @@ fn users_migration_from_v5_preserves_data_and_runs_once() {
     c.execute("INSERT INTO sales(id,request_key,total,payment,session_id) VALUES('legacy-sale','legacy-request',1250,'efectivo','legacy-cash')", []).unwrap();
 
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(c.query_row("SELECT price FROM products WHERE id='legacy-product'", [], |r| r.get::<_, i64>(0)).unwrap(), 1250);
     assert_eq!(c.query_row("SELECT total FROM sales WHERE id='legacy-sale'", [], |r| r.get::<_, i64>(0)).unwrap(), 1250);
@@ -4636,7 +5050,7 @@ fn stock_minimum_migration_from_v6_preserves_existing_products() {
     c.execute_batch(include_str!("../migrations/006_users.sql")).unwrap();
     c.execute("INSERT INTO products(id,code,name,category,price,cost,unit,stock) VALUES('legacy-stock','LEGACY','Anterior','Prueba',1250,725,'kg',1250)", []).unwrap();
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT code,name,stock,stock_minimum FROM products WHERE id='legacy-stock'", [], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<i64>>(3)?))).unwrap(), ("LEGACY".into(),"Anterior".into(),1250,None));
     assert!(c.execute("UPDATE products SET stock_minimum=-1 WHERE id='legacy-stock'", []).is_err());
     c.execute("UPDATE products SET stock_minimum=750 WHERE id='legacy-stock'", []).unwrap();
@@ -4649,7 +5063,7 @@ fn stock_minimum_migration_from_v6_preserves_existing_products() {
 #[test]
 fn cash_actor_migration_preserves_v7_history_and_fresh_install() {
     let fresh = store();
-    assert_eq!(fresh.1.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(fresh.1.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
 
     let dir = tempfile::tempdir().unwrap();
     let mut c = connect(&dir.path().join("v7.sqlite")).unwrap();
@@ -4667,7 +5081,7 @@ fn cash_actor_migration_preserves_v7_history_and_fresh_install() {
     c.execute("INSERT INTO cash_sessions(id,opening,closed_at,expected,counted) VALUES('old-session',100,'2026-09-23 10:00:00',125,125)", []).unwrap();
     c.execute("INSERT INTO cash_movements(id,session_id,amount,kind,reason,reference) VALUES('old-movement','old-session',25,'entrada','Histórico','old')", []).unwrap();
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT opening,expected,counted,opened_by_user_id,closed_by_user_id FROM cash_sessions WHERE id='old-session'", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<String>>(3)?,r.get::<_, Option<String>>(4)?))).unwrap(), (100,125,125,None,None));
     assert_eq!(c.query_row("SELECT amount,actor_user_id FROM cash_movements WHERE id='old-movement'", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, Option<String>>(1)?))).unwrap(), (25,None));
     let schema_version: i64 = c.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
@@ -4678,7 +5092,7 @@ fn cash_actor_migration_preserves_v7_history_and_fresh_install() {
 #[test]
 fn supplier_receipt_migration_preserves_v8_suppliers_and_stock_history() {
     let (_fresh_dir, fresh) = store();
-    assert_eq!(fresh.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(fresh.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
 
     let dir = tempfile::tempdir().unwrap();
     let mut c = connect(&dir.path().join("v8.sqlite")).unwrap();
@@ -4698,7 +5112,7 @@ fn supplier_receipt_migration_preserves_v8_suppliers_and_stock_history() {
     c.execute("INSERT INTO products(id,code,name,category,price,cost,unit,stock) VALUES('product-old','OLD','Producto anterior','',100,50,'unidad',1000)", []).unwrap();
     c.execute("INSERT INTO stock_movements(id,product_id,quantity,kind,reason,reference) VALUES('movement-old','product-old',1000,'entrada','Histórico','old')", []).unwrap();
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT name FROM suppliers WHERE id='supplier-old'", [], |r| r.get::<_, String>(0)).unwrap(), "Proveedor anterior");
     assert_eq!(c.query_row("SELECT quantity,receipt_id,receipt_line_id FROM stock_movements WHERE id='movement-old'", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, Option<String>>(1)?,r.get::<_, Option<String>>(2)?))).unwrap(), (1000,None,None));
     assert_eq!(c.query_row("SELECT stock FROM products WHERE id='product-old'", [], |r| r.get::<_, i64>(0)).unwrap(), 1000);
@@ -4728,7 +5142,7 @@ fn supplier_reference_migration_preserves_v9_receipts() {
     c.execute("INSERT INTO suppliers(id,name,phone,email,notes) VALUES('old-supplier','Anterior','','','')", []).unwrap();
     c.execute("INSERT INTO supplier_receipts(id,request_key,supplier_id) VALUES('old-receipt','old-key','old-supplier')", []).unwrap();
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT supplier_id,reference FROM supplier_receipts WHERE id='old-receipt'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).unwrap(), ("old-supplier".into(), None));
     let schema_version: i64 = c.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap();
     migrate(&mut c).unwrap();
@@ -4738,7 +5152,7 @@ fn supplier_reference_migration_preserves_v9_receipts() {
 #[test]
 fn return_reversal_migration_preserves_v10_history_and_fresh_schema() {
     let (_fresh_dir, fresh) = store();
-    assert_eq!(fresh.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(fresh.conn().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(count(&fresh, "return_reversals"), 0);
     assert_eq!(count(&fresh, "cash_compensations"), 0);
 
@@ -4758,7 +5172,7 @@ fn return_reversal_migration_preserves_v10_history_and_fresh_schema() {
     ] { c.execute_batch(migration).unwrap(); }
     c.execute_batch("INSERT INTO products(id,code,name,category,price,cost,unit,stock) VALUES('old-product','OLD','Anterior','',100,50,'unidad',0); INSERT INTO cash_sessions(id,opening,closed_at,expected,counted) VALUES('old-cash',0,'2026-09-23 12:00:00',0,0); INSERT INTO sales(id,request_key,total,payment,session_id) VALUES('old-sale','old-sale-key',100,'efectivo','old-cash'); INSERT INTO sale_lines(id,sale_id,product_id,description,code,price,quantity,total) VALUES('old-sale-line','old-sale','old-product','Anterior','OLD',100,1000,100); INSERT INTO returns(id,request_key,sale_id,reason,total) VALUES('old-return','old-return-key','old-sale','Histórica',100); INSERT INTO return_lines(id,return_id,sale_line_id,quantity,total) VALUES('old-return-line','old-return','old-sale-line',1000,100);").unwrap();
     migrate(&mut c).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
     assert_eq!(c.query_row("SELECT sale_id,reason,total,actor_user_id FROM returns WHERE id='old-return'", [], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<String>>(3)?))).unwrap(), ("old-sale".into(),"Histórica".into(),100,None));
     assert_eq!(c.query_row("SELECT COUNT(*) FROM return_lines WHERE id='old-return-line'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
@@ -4803,7 +5217,7 @@ fn return_actor_reversal_and_post_close_compensations_survive_backup() {
 
     let archive = runtime.store.backup(dir.path(), false).unwrap();
     let manifest: Value = { let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap(); serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap() };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
     let restored = target.conn().unwrap();
@@ -4890,7 +5304,7 @@ fn supplier_receipt_links_are_atomic_role_checked_and_restored() {
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
     };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
     check_links(&target);
@@ -4939,7 +5353,7 @@ fn authenticated_cash_actors_survive_backup_restore() {
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap()
     };
-    assert_eq!(manifest["schema"], 16);
+    assert_eq!(manifest["schema"], 17);
     let (_target_dir, target) = store();
     target.restore(&archive, true).unwrap();
     check(&target);

@@ -10,5 +10,6 @@ pub mod desktop;
 pub mod import;
 pub mod notifications;
 pub mod pricing;
+pub mod product_deletion;
 pub mod sales;
 pub mod statistics;

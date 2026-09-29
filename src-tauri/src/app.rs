@@ -1,4 +1,4 @@
-use crate::{auth, catalog, db::*, deliveries, export, import, notifications::{self, HttpTransport, LinkScan}, sales, statistics};
+use crate::{auth, catalog, db::*, deliveries, export, import, notifications::{self, HttpTransport, LinkScan}, product_deletion, sales, statistics};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 pub struct Runtime {
@@ -173,6 +173,8 @@ impl Runtime {
             }
             "telegram_link_check" | "telegram_test_send" => fail("Operación disponible desde la aplicación de escritorio"),
             "product_save" => catalog::save_product(s, &payload),
+            "product_delete_preview" => product_deletion::preview(s, &payload),
+            "product_delete_confirm" => product_deletion::confirm(s, &payload, &user.id),
             "product_percentage_preview" => catalog::preview_percentage(s, &payload),
             "product_percentage_confirm" => catalog::confirm_percentage(s, &payload),
             "product_percentage_batch_preview" => catalog::preview_percentage_batch(s, &payload),

@@ -584,6 +584,8 @@ pub const PERMISSION_MATRIX: &[PermissionRule] = &[
     PermissionRule { kind: "product_percentage_confirm", admin: true, empleado: false },
     PermissionRule { kind: "product_percentage_batch_preview", admin: true, empleado: false },
     PermissionRule { kind: "product_percentage_batch_confirm", admin: true, empleado: false },
+    PermissionRule { kind: "product_delete_preview", admin: true, empleado: false },
+    PermissionRule { kind: "product_delete_confirm", admin: true, empleado: false },
     PermissionRule {
         kind: "stock_adjust",
         admin: true,

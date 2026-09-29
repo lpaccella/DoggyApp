@@ -187,6 +187,19 @@ tr:last-child td { border-bottom: 0; }
 .price-adjust-preview button { margin-left: auto; }
 .product-price-values { display: grid; gap: 3px; min-width: 150px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .product-price-values span { white-space: nowrap; }
+.catalog-selection-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 260px)); gap: 16px; }
+.catalog-selection-filters .field { min-width: 0; }
+.catalog-selection-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+.catalog-selection-actions .actions { gap: 8px; margin: 0; }
+.catalog-selection-actions button { padding: 7px 10px; font-size: 12px; }
+.catalog-selection-limit { margin: 0 0 12px; font-size: 13px; }
+.catalog-delete-error { margin: 0 0 12px; font-size: 13px; }
+.catalog-delete-preview { margin: 0 0 18px; padding: 16px 18px; background: #fbf8f3; border-left: 3px solid var(--brand); border-radius: 0 10px 10px 0; }
+.catalog-delete-preview h3 { margin: 0 0 8px; font-size: 16px; }
+.catalog-delete-preview p { margin: 0 0 10px; font-size: 13px; }
+.catalog-delete-preview ul { max-height: 220px; overflow: auto; margin: 0 0 12px; padding-left: 20px; font-size: 13px; }
+.catalog-product-checkbox { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; cursor: pointer; }
+@media (max-width: 600px) { .catalog-selection-filters { grid-template-columns: 1fr; } }
 .bulk-price-adjust .panel-title p { margin: 5px 0 0; font-size: 13px; }
 .bulk-price-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .bulk-price-filters .field { min-width: 0; }

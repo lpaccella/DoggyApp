@@ -676,7 +676,7 @@ pub fn connect(path: &Path) -> Result<Connection> {
 }
 pub fn migrate(c: &mut Connection) -> Result<()> {
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v > 19 {
+    if v > 20 {
         return fail("Esta base de datos necesita una versión más reciente de DoggyApp");
     }
     if v == 0 {
@@ -783,6 +783,11 @@ pub fn migrate(c: &mut Connection) -> Result<()> {
     if v < 19 {
         let t = c.transaction()?;
         t.execute_batch(include_str!("../migrations/019_product_supplier.sql"))?;
+        t.commit()?;
+    }
+    if v < 20 {
+        let t = c.transaction()?;
+        t.execute_batch(include_str!("../migrations/020_product_import_cleanup.sql"))?;
         t.commit()?;
     }
     Ok(())

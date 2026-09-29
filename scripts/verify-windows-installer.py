@@ -1,4 +1,5 @@
 """Verify and package the built Windows x64 NSIS installer for a pilot release."""
+import argparse
 from datetime import date
 from pathlib import Path
 import hashlib
@@ -11,14 +12,19 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output-dir', type=Path, help='Separate delivery directory, relative to the repository root')
+parser.add_argument('--tag', default='piloto', help='Suffix for the installer and ZIP names')
+parser.add_argument('--release-note', default='', help='Short description to include in the delivery readme')
+args = parser.parse_args()
 VERSION = json.loads((ROOT / 'src-tauri/tauri.conf.json').read_text())['version']
 RELEASE = ROOT / 'src-tauri/target/x86_64-pc-windows-msvc/release'
 SOURCE = RELEASE / f'bundle/nsis/DoggyApp_{VERSION}_x64-setup.exe'
 APP = RELEASE / 'doggyapp.exe'
 SCRIPT = (RELEASE / 'nsis/x64/installer.nsi').read_text(encoding='utf-8-sig')
 RUNTIME = Path(re.search(r'!define WEBVIEW2INSTALLERPATH "([^"]+)"', SCRIPT).group(1))
-OUTPUT = ROOT / f'entregas/windows/piloto-{VERSION}'
-INSTALLER = OUTPUT / f'DoggyApp-{VERSION}-Windows-x64-piloto.exe'
+OUTPUT = ROOT / args.output_dir if args.output_dir else ROOT / f'entregas/windows/piloto-{VERSION}'
+INSTALLER = OUTPUT / f'DoggyApp-{VERSION}-Windows-x64-{args.tag}.exe'
 PARTS_DIR = OUTPUT / 'partes'
 
 
@@ -102,15 +108,16 @@ joiner.write_text(
     'pause\r\n', encoding='ascii', newline='')
 (OUTPUT / 'SHA256.txt').write_text(f'{source_hash}  {INSTALLER.name}\n', encoding='utf-8')
 (PARTS_DIR / 'LEEME-PARTES.txt').write_text(
-    f'DoggyApp {VERSION} - piloto Windows x64\n\n'
+    f'DoggyApp {VERSION} - {args.tag} Windows x64\n\n'
     'Copia todas las partes y Unir-DoggyApp-Piloto.cmd a una carpeta LOCAL de Windows.\n'
     'Copia las partes una a una o en grupos pequenos si la carpeta compartida tiene limite.\n'
     'Ejecuta el .cmd desde esa carpeta local; comprobara el SHA-256.\n'
     'No unas las partes en la carpeta de red ni las mezcles con entregas anteriores.\n'
     f'SHA-256 esperado: {source_hash}\n', encoding='utf-8')
 (OUTPUT / 'LEEME-PILOTO.txt').write_text(
-    f'DoggyApp {VERSION} - instalador de piloto para Windows x64\n\n'
-    'Instalacion por usuario, asistente en espanol y WebView2 incluido para instalar sin descarga.\n'
+    f'DoggyApp {VERSION} - instalador {args.tag} para Windows x64\n\n'
+    + (f'{args.release_note}\n\n' if args.release_note else '')
+    + 'Instalacion por usuario, asistente en espanol y WebView2 incluido para instalar sin descarga.\n'
     'Si actualizas una tienda con datos, crea antes una copia .petbackup y guardala fuera del equipo.\n'
     'Cierra DoggyApp y ejecuta el instalador sobre la instalacion anterior; no borres la carpeta de datos.\n'
     'Si es una tienda nueva, configura la cuenta Admin, la moneda y el destino de copias antes de operar.\n'
@@ -130,10 +137,10 @@ joiner.write_text(
     'No hay firma Authenticode.\n'
     f'Tamano instalador: {INSTALLER.stat().st_size} bytes\n'
     f'SHA-256 instalador: {source_hash}\n', encoding='utf-8')
-archive = OUTPUT / f'DoggyApp-{VERSION}-Windows-x64-piloto.zip'
+archive = OUTPUT / f'DoggyApp-{VERSION}-Windows-x64-{args.tag}.zip'
 with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_STORED) as bundle:
     for item in (INSTALLER, OUTPUT / 'LEEME-PILOTO.txt', OUTPUT / 'VERIFICACION.txt', OUTPUT / 'SHA256.txt'):
-        bundle.write(item, arcname=f'DoggyApp-{VERSION}-Windows-x64-piloto/{item.name}')
+        bundle.write(item, arcname=f'DoggyApp-{VERSION}-Windows-x64-{args.tag}/{item.name}')
 with zipfile.ZipFile(archive) as bundle:
     assert bundle.testzip() is None
 print(f'Instalador: {INSTALLER}')

@@ -38,6 +38,10 @@ Después de compilar, `python3 scripts/verify-windows-installer.py` extrae y com
 
 La versión 0.1.1 solo cambia la identificación de versión respecto del último instalador de prueba que el usuario confirmó funcional en su VM. Pasaron 117 pruebas de UI, 23 unitarias Rust y 152 de integración Rust; una prueba de cada suite quedó omitida. El instalador concreto 0.1.1 se compiló y verificó en macOS. Su instalación, actualización desde 0.1.0 y funcionamiento en el equipo del comercio siguen pendientes de comprobación nativa. Antes de actualizar una tienda con datos, conservar una copia `.petbackup` fuera del equipo.
 
+## Actualización de borrado de productos · 2026-09-29
+
+Esta compilación conserva el número de versión `0.1.1`, pero incluye la selección, vista previa, confirmación y limpieza de importaciones al borrar el último producto elegible. Se entrega separada del piloto anterior en `entregas/Windows/actualizacion-borrado-productos-2026-09-29/`. El verificador admite `--output-dir` y `--tag` para no sobrescribir la entrega previa. Pasaron 23 pruebas unitarias Rust, 172 flujos Rust, 126 pruebas UI y el build; hubo una prueba ignorada en cada suite. El NSIS se compiló y verificó en macOS. La instalación, el borrado con una base de ensayo y la reimportación en Windows x64 siguen pendientes; usar `tests/manual/eliminacion-productos.md` antes de aplicarlo a datos comerciales.
+
 ## Comprobación en un PC antes de uso real
 
 1. Instalar en un usuario de prueba de Windows x64. Comprobar primera apertura, incluyendo un equipo sin WebView2 previo y con internet desconectado.

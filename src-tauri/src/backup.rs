@@ -26,7 +26,7 @@ fn validate_db(path: &Path) -> Result<i64> {
     let c =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(1..=19).contains(&v) {
+    if !(1..=20).contains(&v) {
         return fail("Versión de datos incompatible");
     }
     let check: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -258,7 +258,7 @@ pub fn unpack(path: &Path, dest: &Path) -> Result<()> {
     };
     if manifest.format != "DoggyApp.petbackup"
         || manifest.version != 1
-        || !(1..=16).contains(&manifest.schema)
+        || !(1..=17).contains(&manifest.schema)
     {
         return fail("Respaldo incompatible con esta versión de DoggyApp");
     }
@@ -346,6 +346,9 @@ pub fn unpack(path: &Path, dest: &Path) -> Result<()> {
     if manifest.schema == 16 && db_version != 19 {
         return fail("El esquema de proveedores de productos del respaldo es incompatible");
     }
+    if manifest.schema == 17 && db_version != 20 {
+        return fail("El esquema de limpieza de productos importados del respaldo es incompatible");
+    }
     Ok(())
 }
 impl Store {
@@ -392,7 +395,7 @@ impl Store {
             let manifest = Manifest {
                 format: "DoggyApp.petbackup".into(),
                 version: 1,
-                schema: 16,
+                schema: 17,
                 created_at: now(),
                 files: files.iter().map(|(n, b)| (n.clone(), hash(b))).collect(),
             };
